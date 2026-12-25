@@ -15,6 +15,7 @@
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <netinet/in.h>
 
 #define WEB_PORT 10001
@@ -25,6 +26,7 @@
 #define KEY_PATH     DATA_DIR "/netguard.key"
 #define RESTORE_PATH DATA_DIR "/netguard.restore"
 #define LIST_SIZE    8192
+#define GRACE_SEC    30     /* 离开前台超过该秒数才恢复联网 */
 
 /* 候选注册表键 (NET_COMMON), 具体哪个对应系统开关需实机确认 */
 static const struct { int key; const char *name; } keys[] = {
@@ -54,6 +56,8 @@ static char history[1024];            /* 候选键的变化记录 */
 static char last_error[128];
 static long focus_app = -1;           /* 最近一次获得手柄焦点的 appId, -1=未知 */
 static int  game_app = -1;            /* 运行中游戏的 appId */
+static time_t away_since;             /* 离开前台的时刻, 0=未离开 */
+static int  blocked_app = -1;         /* 触发断网的游戏 appId */
 static volatile sig_atomic_t running = 1;
 
 static void notify(const char *text) {
@@ -255,11 +259,23 @@ static void check_app(void) {
   update_focus();
   if (id >= 0 && !sceSystemServiceGetAppTitleId(id, cur_title))
     want_block = list_matches(cur_title);
-  if (focus_app >= 0 && (uint32_t)focus_app != (uint32_t)id)
-    want_block = 0; /* 主界面/挂起: 不在前台 */
+  if (want_block && focus_app >= 0 && (uint32_t)focus_app != (uint32_t)id) {
+    /* 不在前台: 仅当此游戏已断网且未超过宽限期时保持断开 */
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!away_since) away_since = now.tv_sec + 1;
+    want_block = blocking && blocked_app == id &&
+                 now.tv_sec + 1 - away_since <= GRACE_SEC;
+  } else {
+    away_since = 0;
+  }
 
-  if (want_block) block_net(); /* 运行期间保持关闭 */
-  else unblock_net();
+  if (want_block) {
+    block_net(); /* 运行期间保持关闭 */
+    if (blocking) blocked_app = id;
+  } else {
+    unblock_net(); /* 游戏退出、条目禁用或离开超时 */
+  }
 }
 
 /* ---------- 配置与网页 ---------- */
